@@ -1,0 +1,82 @@
+# Apply with: docker compose -f compose.yaml -f compose.app.yaml up -d --build --wait
+# The base file owns the existing project name and PostgreSQL volume.
+x-database-environment: &database-environment
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: ${POSTGRES_USER:-documind}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:-documind}
+
+services:
+  db:
+    ports: !reset []
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  migrate:
+    image: documind-backend:local
+    pull_policy: never
+    command: ["python", "-m", "app.migrate"]
+    environment: *database-environment
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+
+  backend:
+    build: ./backend
+    image: documind-backend:local
+    environment:
+      <<: *database-environment
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      DOCUMIND_OLLAMA_DOCKER_HOST: "1"
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+      OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-embeddinggemma}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-180}
+      RAG_PROFILE: ${RAG_PROFILE:-baseline}
+      RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.45}
+      RAG_MAX_CONTEXT_CHARS: ${RAG_MAX_CONTEXT_CHARS:-4800}
+      DOCUMIND_TRUSTED_HOSTS: ${DOCUMIND_TRUSTED_HOSTS:-127.0.0.1:8001,127.0.0.1:${FRONTEND_PORT:-8080},localhost:${FRONTEND_PORT:-8080}}
+      DOCUMIND_TRUSTED_ORIGINS: ${DOCUMIND_TRUSTED_ORIGINS:-http://127.0.0.1:${FRONTEND_PORT:-8080},http://localhost:${FRONTEND_PORT:-8080}}
+      MAX_PDF_UPLOAD_BYTES: ${MAX_PDF_UPLOAD_BYTES:-10485760}
+      MAX_PDF_PAGES: ${MAX_PDF_PAGES:-200}
+      MAX_PDF_TEXT_CHARS: ${MAX_PDF_TEXT_CHARS:-300000}
+      MAX_PDF_CHUNKS: ${MAX_PDF_CHUNKS:-512}
+      PDF_CHUNK_SIZE: ${PDF_CHUNK_SIZE:-800}
+      PDF_CHUNK_OVERLAP: ${PDF_CHUNK_OVERLAP:-100}
+      ANALYSIS_MAX_STEPS: ${ANALYSIS_MAX_STEPS:-5}
+      ANALYSIS_MAX_CONTEXT_CHARS: ${ANALYSIS_MAX_CONTEXT_CHARS:-3200}
+      ANALYSIS_TIMEOUT_SECONDS: ${ANALYSIS_TIMEOUT_SECONDS:-100}
+      ANALYSIS_MODEL_TIMEOUT_SECONDS: ${ANALYSIS_MODEL_TIMEOUT_SECONDS:-20}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 40s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_MAX_PDF_UPLOAD_BYTES: ${MAX_PDF_UPLOAD_BYTES:-10485760}
+    image: documind-frontend:local
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]

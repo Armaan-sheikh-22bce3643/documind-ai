@@ -1,0 +1,225 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend and pgvector
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_USER: documind_ci
+          POSTGRES_PASSWORD: documind-ci-only
+          POSTGRES_DB: documind_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U documind_ci -d documind_ci"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.3'
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements-container.lock
+            backend/requirements-ci.lock
+      - name: Install pinned Linux dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/documind-test"
+          py="$RUNNER_TEMP/documind-test/bin/python"
+          grep '^pip==' backend/requirements-container.lock > "$RUNNER_TEMP/documind-pip.lock"
+          "$py" -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/documind-pip.lock"
+          "$py" -m pip install --require-hashes --only-binary=:all: -r backend/requirements-ci.lock
+          "$py" -m pip check
+          echo "$RUNNER_TEMP/documind-test/bin" >> "$GITHUB_PATH"
+      - name: Backend unit, API, security and PDF tests
+        working-directory: backend
+        run: python -m pytest -q tests --ignore=tests/test_postgres.py --junitxml="$RUNNER_TEMP/backend.xml"
+      - name: Apply migrations and run PostgreSQL integration tests
+        working-directory: backend
+        env:
+          DOCUMIND_TEST_DATABASE: '1'
+          DATABASE_URL: ''
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+          POSTGRES_USER: documind_ci
+          POSTGRES_PASSWORD: documind-ci-only
+          POSTGRES_DB: documind_ci
+        run: |
+          python -m app.migrate
+          python -m pytest -q tests/test_postgres.py --junitxml="$RUNNER_TEMP/postgres.xml"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse(Path(os.environ["RUNNER_TEMP"]) / "postgres.xml")
+          tests = list(report.iter("testcase"))
+          assert tests and not any(test.find("skipped") is not None for test in tests)
+          print(f"Executed {len(tests)} PostgreSQL tests with no skips.")
+          PY
+      - name: Evaluation fixtures and scoring tests
+        run: python -m pytest -q evaluation/tests --junitxml="$RUNNER_TEMP/evaluation.xml"
+      - name: Audit the pinned Python environment
+        run: |
+          python -m venv "$RUNNER_TEMP/documind-audit"
+          audit="$RUNNER_TEMP/documind-audit/bin/python"
+          "$audit" -m pip install --only-binary=:all: pip-audit==2.10.1
+          "$audit" -m pip_audit --strict --path "$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+      - name: Summarize Python tests
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write("## Python tests\n\n| Suite | Passed | Failed | Skipped |\n|---|---:|---:|---:|\n")
+              for name in ("backend", "postgres", "evaluation"):
+                  report = Path(os.environ["RUNNER_TEMP"]) / f"{name}.xml"
+                  if not report.exists():
+                      summary.write(f"| {name} | — | — | — |\n")
+                      continue
+                  cases = list(ElementTree.parse(report).iter("testcase"))
+                  failed = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
+                  skipped = sum(case.find("skipped") is not None for case in cases)
+                  summary.write(f"| {name} | {len(cases) - failed - skipped} | {failed} | {skipped} |\n")
+          PY
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-junit
+          path: |
+            ${{ runner.temp }}/backend.xml
+            ${{ runner.temp }}/postgres.xml
+            ${{ runner.temp }}/evaluation.xml
+          retention-days: 5
+
+  frontend:
+    name: Frontend and browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.13.1'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Install Playwright Chromium and system libraries
+        run: npx --no-install playwright install --with-deps chromium
+      - name: Run browser tests against mocked API responses
+        env:
+          DOCUMIND_TEST_BROWSER: chromium
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: test-results/junit.xml
+        run: npm test -- --reporter=line,junit
+      - run: npm run build
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=moderate
+      - name: Upload browser test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-results
+          path: |
+            frontend/test-results/junit.xml
+            frontend/test-results/**/test-failed-*.png
+          retention-days: 5
+
+  docker:
+    name: Docker build and smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.3'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          tags: documind-backend:local
+          load: true
+          push: false
+          cache-from: type=gha,scope=documind-backend
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=documind-backend,mode=max,ignore-error=true' || '' }}
+      - name: Build frontend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          tags: documind-frontend:local
+          load: true
+          push: false
+          cache-from: type=gha,scope=documind-frontend
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=documind-frontend,mode=max,ignore-error=true' || '' }}
+      - name: Validate Compose and smoke-test the isolated stack
+        run: python scripts/ci_docker_smoke.py --output "$RUNNER_TEMP/docker-ci"
+      - name: Upload isolated service logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-smoke-diagnostics
+          path: ${{ runner.temp }}/docker-ci/docker-smoke.log
+          retention-days: 5
+
+  hygiene:
+    name: Workflow lint and repository hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.3'
+      - name: Lint workflow syntax and Actions expressions
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color .github/workflows/ci.yml
+      - name: Reject tracked local data and generated files
+        run: python scripts/ci_repository_check.py
+      - name: Scan Git history for secrets
+        run: |
+          docker run --rm --network none --read-only \
+            --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/repo \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.0@sha256:691af3c7c5a48b16f187ce3446d5f194838f91238f27270ed36eef6359a574d9 \
+            git --redact=100 --no-banner --log-level=error /repo

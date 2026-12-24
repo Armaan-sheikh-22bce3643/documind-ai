@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!requirements-container.lock
+!app/
+!app/*.py
+!migrations/
+!migrations/*.sql
+**/__pycache__
+**/*.pyc
+**/.env*

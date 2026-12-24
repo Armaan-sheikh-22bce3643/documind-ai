@@ -1,0 +1,7 @@
+fastapi[standard-no-fastapi-cloud-cli]==0.165.0
+httpx==0.28.1
+psycopg[binary]==3.3.9
+pymupdf-lite==2.1
+pytest>=9,<10
+python-dotenv==1.2.4
+SQLAlchemy==2.0.58
